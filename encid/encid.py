@@ -1,0 +1,426 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from encid import __version__
+from encid.decoders import decoder_outputs, supported_decoders
+from encid.identifiers import (
+    decode_jwt,
+    identify_all,
+    identify_crypto_or_tokens,
+    identify_hash,
+    magic_identify,
+)
+from encid.models import Candidate, DecodeAttempt, Detection, Layer, clamp, confidence_label
+from encid.scoring import (
+    FLAG_SHAPE_RE,
+    chain_rank,
+    entropy,
+    is_good_text,
+    preview,
+    printable_ratio,
+    score_decode_confidence,
+    score_text,
+)
+
+
+@dataclass(frozen=True)
+class EngineOptions:
+    max_depth: int = 8
+    beam_size: int = 50
+    include_risky: bool = False
+    min_confidence: float = 0.20
+
+
+def _decode_for_identification(data: bytes) -> str:
+    return data.decode("latin-1", errors="replace").strip()
+
+
+def _has_strong_identifier(detections: list[Detection]) -> bool:
+    strong_types = {"hash", "encryption", "key", "certificate", "archive", "file", "capture", "database"}
+    return any(detection.type in strong_types and detection.confidence >= 0.62 for detection in detections)
+
+
+def _attempt_confidence(input_data: bytes, attempt: DecodeAttempt) -> float:
+    confidence = score_decode_confidence(input_data, attempt)
+    output_text = _decode_for_identification(attempt.data)
+    output_detections = (
+        magic_identify(attempt.data)
+        + identify_hash(output_text)
+        + identify_crypto_or_tokens(output_text, attempt.data)
+    )
+    if any(detection.confidence >= 0.80 for detection in output_detections):
+        confidence += 0.10
+    return clamp(confidence)
+
+
+def recursive_decode(raw: bytes, options: EngineOptions) -> list[Candidate]:
+    start_score = score_text(raw)
+    start = Candidate(raw, (), start_score, start_score, 1.0)
+    beam = [start]
+    finished = [start]
+    seen_bytes = {raw}
+
+    for _depth in range(options.max_depth):
+        new_candidates: list[Candidate] = []
+        for candidate in beam:
+            if candidate.layers and FLAG_SHAPE_RE.search(candidate.data):
+                continue
+            for attempt in decoder_outputs(candidate.data, include_risky=options.include_risky):
+                if attempt.data in seen_bytes:
+                    continue
+                seen_bytes.add(attempt.data)
+
+                confidence = _attempt_confidence(candidate.data, attempt)
+                output_score = score_text(attempt.data)
+                output_text = _decode_for_identification(attempt.data)
+                identifiable = bool(
+                    magic_identify(attempt.data)
+                    or identify_hash(output_text)
+                    or identify_crypto_or_tokens(output_text, attempt.data)
+                )
+                good = is_good_text(attempt.data) or bool(FLAG_SHAPE_RE.search(attempt.data))
+
+                if confidence < options.min_confidence and not good and not identifiable:
+                    continue
+
+                layer = Layer(
+                    index=len(candidate.layers) + 1,
+                    action=attempt.action,
+                    input_preview=preview(candidate.data),
+                    output_preview=preview(attempt.data),
+                    output_score=round(output_score, 2),
+                    confidence=confidence,
+                    confidence_label=confidence_label(confidence),
+                    risk=attempt.risk,
+                    reason=attempt.reason,
+                    evidence=attempt.evidence,
+                )
+                layer_count = len(candidate.layers) + 1
+                chain_confidence = clamp((candidate.confidence * len(candidate.layers) + confidence) / layer_count)
+                chain_score = chain_rank(output_score, chain_confidence, layer_count)
+                new_candidate = Candidate(
+                    attempt.data,
+                    candidate.layers + (layer,),
+                    output_score,
+                    chain_score,
+                    chain_confidence,
+                )
+
+                promising = (
+                    confidence >= options.min_confidence
+                    or good
+                    or identifiable
+                    or output_score > candidate.text_score - 5
+                )
+                if promising:
+                    new_candidates.append(new_candidate)
+                    finished.append(new_candidate)
+
+        if not new_candidates:
+            break
+        new_candidates.sort(key=lambda item: item.chain_score, reverse=True)
+        beam = new_candidates[:options.beam_size]
+
+    finished.sort(
+        key=lambda item: (
+            bool(FLAG_SHAPE_RE.search(item.data)),
+            item.chain_score,
+            item.confidence,
+            -len(item.layers),
+        ),
+        reverse=True,
+    )
+    return finished
+
+
+def classify_final(input_text: str, input_raw: bytes, best: Candidate) -> tuple[str, list[Detection], dict | None]:
+    detections = identify_all(input_text, input_raw)
+    final_text = _decode_for_identification(best.data)
+
+    if best.layers:
+        detections.extend(identify_all(final_text, best.data))
+
+    unique: list[Detection] = []
+    seen: set[tuple[str, str, str]] = set()
+    for detection in detections:
+        key = (detection.type, detection.name, detection.reason)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(detection)
+    unique.sort(key=lambda item: item.confidence, reverse=True)
+
+    jwt = decode_jwt(input_text) or decode_jwt(final_text)
+
+    if best.layers:
+        result_type = "encoded"
+    elif any(detection.type == "hash" for detection in unique):
+        result_type = "hash"
+    elif any(detection.type == "encryption" for detection in unique):
+        result_type = "encryption"
+    elif any(detection.type in {"token", "key", "certificate", "signature", "file", "archive", "capture", "database"} for detection in unique):
+        result_type = "identifier"
+    elif any(detection.type == "encoding" and detection.confidence >= 0.55 for detection in unique):
+        result_type = "encoding-candidate"
+    else:
+        result_type = "plain/unknown"
+
+    return result_type, unique, jwt
+
+
+def build_result(raw: bytes, options: EngineOptions) -> dict:
+    input_text = _decode_for_identification(raw)
+    candidates = recursive_decode(raw, options)
+    best = candidates[0]
+
+    original_detections = identify_all(input_text, raw)
+    original_score = score_text(raw)
+    if (
+        best.layers
+        and _has_strong_identifier(original_detections)
+        and best.confidence < 0.76
+        and best.text_score < original_score + 18
+        and not FLAG_SHAPE_RE.search(best.data)
+    ):
+        best = Candidate(raw, (), original_score, original_score, 1.0)
+
+    result_type, detections, jwt = classify_final(input_text, raw, best)
+
+    def candidate_to_dict(candidate: Candidate) -> dict:
+        return candidate.to_dict(
+            preview(candidate.data, 1500),
+            entropy(candidate.data),
+            printable_ratio(candidate.data),
+        )
+
+    return {
+        "tool": "encid",
+        "version": __version__,
+        "type": result_type,
+        "input_preview": preview(raw, 500),
+        "input_entropy": round(entropy(raw), 3),
+        "input_printable_ratio": round(printable_ratio(raw), 3),
+        "detections": [detection.to_dict() for detection in detections],
+        "jwt": jwt,
+        "best_chain": candidate_to_dict(best),
+        "other_candidates": [
+            candidate_to_dict(candidate)
+            for candidate in candidates
+            if candidate.layers and candidate.data != best.data
+        ][:8],
+        "notes": [
+            "Hashes are one-way: encid identifies hash shapes but does not crack them.",
+            "Encryption is identified by structure, signatures, and entropy; keys are required for decryption.",
+            "Ambiguous transforms are down-ranked unless output evidence is strong. Use --risky for broader CTF brute force.",
+        ],
+    }
+
+
+def output_text(result: dict, *, show_all: bool = False, explain: bool = False, banner: bool = True) -> None:
+    if banner:
+        print(f"encid {result['version']}")
+    print(f"type: {result['type']}")
+
+    chain = result["best_chain"]
+    print(f"confidence: {chain['confidence_label']} ({chain['confidence']:.3f})")
+    print(f"input: entropy={result['input_entropy']} printable={result['input_printable_ratio']}")
+
+    if result["detections"]:
+        print("\nidentifier/verifier:")
+        for detection in result["detections"][:12]:
+            print(
+                f"  - {detection['type']} | {detection['name']} | "
+                f"confidence={detection['confidence_label']} ({detection['confidence']:.3f})"
+            )
+            if explain:
+                print(f"    {detection['reason']}")
+                if detection["evidence"]:
+                    print(f"    evidence: {', '.join(detection['evidence'])}")
+
+    if result.get("jwt"):
+        print("\njwt decoded parts:")
+        print(json.dumps(result["jwt"], indent=2, ensure_ascii=False))
+
+    if chain["layers"]:
+        print("\ndecode sequence:")
+        for layer in chain["layers"]:
+            print(
+                f"  {layer['index']} | {layer['action']} | "
+                f"confidence={layer['confidence_label']} ({layer['confidence']:.3f}) | risk={layer['risk']}"
+            )
+            if explain and layer["reason"]:
+                print(f"      {layer['reason']}")
+            print(f"      => {layer['output_preview']}")
+
+    print("\nfinal:")
+    print(chain["final_text"])
+
+    if show_all and result["other_candidates"]:
+        print("\nother candidate chains:")
+        for index, candidate in enumerate(result["other_candidates"], 1):
+            actions = " -> ".join(layer["action"] for layer in candidate["layers"])
+            print(
+                f"\n[{index}] score={candidate['score']} "
+                f"confidence={candidate['confidence_label']} ({candidate['confidence']:.3f})"
+            )
+            print(f"    {actions}")
+            print(f"    {candidate['final_text']}")
+
+
+def _read_input(args: argparse.Namespace) -> bytes:
+    if args.file:
+        return Path(args.file).read_bytes()
+    if args.value is not None:
+        return args.value.encode()
+    return sys.stdin.buffer.read()
+
+
+def _options_from_args(args: argparse.Namespace) -> EngineOptions:
+    return EngineOptions(
+        max_depth=max(0, args.max_depth),
+        beam_size=max(1, args.beam_size),
+        include_risky=args.risky,
+        min_confidence=max(0.0, min(1.0, args.min_confidence)),
+    )
+
+
+def run_self_test(args: argparse.Namespace) -> int:
+    examples = [
+        "cGljb0NURnt0ZXN0X2ZsYWd9",
+        "7069636f4354467b6865785f746573747d",
+        "uggcf%3A%2F%2Frknzcyr.pbz",
+        "... --- ..-. - .-- .- .-. .. -.-. .-",
+        "5d41402abc4b2a76b9719d911017c592",
+        "++++++++[>++++++++<-]>+.+.+.",
+    ]
+    options = _options_from_args(args)
+    for item in examples:
+        print("=" * 80)
+        print("input:", item)
+        result = build_result(item.encode(), options)
+        output_text(result, show_all=False, explain=True, banner=False)
+    return 0
+
+
+def run_interactive(args: argparse.Namespace) -> int:
+    options = _options_from_args(args)
+    show_json = args.json
+    show_all = args.all
+    explain = args.explain
+    print(f"encid {__version__} interactive")
+    print("commands: :help :quit :json :text :all :risky :safe :depth N :file PATH")
+    while True:
+        try:
+            line = input("encid> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        command = line.strip()
+        if command in {":q", ":quit", ":exit"}:
+            return 0
+        if command == ":help":
+            print("enter data to analyze, or use :file PATH, :depth N, :risky, :safe, :json, :text, :all")
+            continue
+        if command == ":json":
+            show_json = True
+            print("json output on")
+            continue
+        if command == ":text":
+            show_json = False
+            print("text output on")
+            continue
+        if command == ":all":
+            show_all = not show_all
+            print(f"all candidates {'on' if show_all else 'off'}")
+            continue
+        if command == ":risky":
+            options = EngineOptions(options.max_depth, options.beam_size, True, options.min_confidence)
+            print("risky decoders on")
+            continue
+        if command == ":safe":
+            options = EngineOptions(options.max_depth, options.beam_size, False, options.min_confidence)
+            print("risky decoders off")
+            continue
+        if command.startswith(":depth "):
+            try:
+                depth = int(command.split(None, 1)[1])
+            except ValueError:
+                print("depth must be an integer")
+                continue
+            options = EngineOptions(max(0, depth), options.beam_size, options.include_risky, options.min_confidence)
+            print(f"max depth {options.max_depth}")
+            continue
+        if command.startswith(":file "):
+            path = command.split(None, 1)[1]
+            try:
+                raw = Path(path).read_bytes()
+            except OSError as exc:
+                print(f"read failed: {exc}")
+                continue
+        else:
+            raw = line.encode()
+
+        result = build_result(raw, options)
+        if show_json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            output_text(result, show_all=show_all, explain=explain, banner=False)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="encid",
+        description="Recursive decoder and identifier for encodings, hashes, ciphertext, and CTF-style data.",
+    )
+    parser.add_argument("value", nargs="?", help="input string")
+    parser.add_argument("-f", "--file", help="read raw input from file")
+    parser.add_argument("-d", "--max-depth", type=int, default=8, help="max recursive decoding layers")
+    parser.add_argument("--beam-size", type=int, default=50, help="candidate search width")
+    parser.add_argument("--min-confidence", type=float, default=0.20, help="drop decode attempts below this confidence")
+    parser.add_argument("--risky", action="store_true", help="enable broad/brute-force decoders with higher false-positive risk")
+    parser.add_argument("--json", action="store_true", help="JSON output")
+    parser.add_argument("--all", action="store_true", help="show alternate decode chains")
+    parser.add_argument("--explain", action="store_true", help="show reasons and evidence")
+    parser.add_argument("-i", "--interactive", action="store_true", help="start an interactive shell")
+    parser.add_argument("--list-decoders", action="store_true", help="list available decoder families")
+    parser.add_argument("--self-test", action="store_true", help="run quick smoke tests")
+    parser.add_argument("--version", action="version", version=f"encid {__version__}")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.list_decoders:
+        for name in supported_decoders():
+            print(name)
+        return 0
+
+    if args.self_test:
+        return run_self_test(args)
+
+    if args.interactive:
+        return run_interactive(args)
+
+    raw = _read_input(args)
+    if not raw:
+        parser.error("provide a value, --file, stdin data, or --interactive")
+
+    result = build_result(raw, _options_from_args(args))
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        output_text(result, show_all=args.all, explain=args.explain)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

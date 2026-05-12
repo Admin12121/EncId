@@ -1,132 +1,114 @@
 # encid
 
-CTF encoding tracker + recursive decoder + hash/encryption identifier.
+![encid logo](assets/logo.svg)
 
-## Purpose
+`encid` is a fast terminal tool for CTF, cryptography, and forensics triage. It identifies likely hashes, ciphertext, file signatures, and encoded data, then recursively decodes safe layers while showing the exact chain and confidence for each step.
 
-`encid` is **not** a hash cracker and **not** a decryptor.
-
-It does:
-
-1. Detect likely hashes.
-2. Detect likely encryption/ciphertext/token formats.
-3. Decode normal encodings recursively until readable plaintext.
-4. Show the exact decode chain in sequence.
+It is heuristic, not magic. Some byte strings are genuinely ambiguous, so encid reports confidence and evidence instead of pretending that MD5-shaped hex, random hex, ciphertext, and raw bytes are always distinguishable.
 
 ## Install
 
+Development install with `uv`:
+
 ```bash
-chmod +x encid
-sudo mv encid /usr/local/bin/encid
+uv sync
+uv run encid "SGVsbG8="
 ```
+
+Install as a user tool from this checkout:
+
+```bash
+uv tool install -e .
+encid "cGljb0NURnt0ZXN0X2ZsYWd9"
+```
+
+After publishing to PyPI:
+
+```bash
+uv tool install -U encid
+```
+
+The runtime is stdlib-only, which keeps packaging practical for Debian, Arch, Homebrew, Nix, and other distro channels.
+
+## Distro Packaging Path
+
+- PyPI/uv: publish the wheel and sdist from `uv build`; users install with `uv tool install -U encid`.
+- Debian/Ubuntu: package the wheel with the `encid` console script and depend on `python3`.
+- Arch: a `PKGBUILD` can build from the sdist with PEP 517 and install the generated wheel.
+- Homebrew: a formula can use the sdist URL and expose the `encid` script from the Python virtualenv.
+
+Because encid has no runtime dependencies, distro packages do not need vendored libraries.
 
 ## Usage
 
 ```bash
 encid "SGVsbG8="
-encid "cGljb0NURnt0ZXN0X2ZsYWd9"
-encid --max-depth 10 "MULTI_LAYER_STRING"
-encid -f data.txt
-encid --json "..."
-encid --all "..."
-encid --explain "gAAAAAB..."
+encid "7069636f4354467b6865785f746573747d"
+encid -f sample.bin
+encid --json "gAAAAAB..."
+encid --all --explain "MULTI_LAYER_STRING"
+encid --risky "CLASSICAL_OR_ESOLANG_CTF_TEXT"
+encid --interactive
 ```
 
-## Output format
+Default mode favors lower false positives. `--risky` enables broader brute-force and highly overlapping decoders such as affine, rail fence, base36/base62/base91/base92, ROT47, and columnar transposition.
+
+## Project Layout
 
 ```text
-type: encode
-
-decode sequence:
-  1 | base64/base64url
-      => picoCTF{test_flag}
-
-final:
-picoCTF{test_flag}
+encid/
+  encid.py          CLI, recursive engine, result builder
+  decoders/         decoding transforms and decoder registry
+  identifiers/      hash, token, crypto, file, and encoding identifiers
+  scoring/          entropy, text scoring, confidence ranking
+  models.py         shared dataclasses
+assets/
+  logo.svg
+tests/
 ```
 
-For hash:
+`main.py` is kept as a compatibility wrapper for `python main.py ...`.
 
-```text
-type: hash
+## Supported Decoder Families
 
-identifier/verifier:
-  - hash | SHA256 candidate | confidence=high
-```
-
-For encryption:
-
-```text
-type: encryption
-
-identifier/verifier:
-  - encryption | Fernet token | confidence=high
-```
-
-## Supported decoding families
-
-- base64 / base64url
-- base32
-- base58
-- base62
-- base85 / ascii85
-- hex / base16
-- URL percent encoding
-- HTML entities
-- Unicode / JS escapes
-- quoted-printable
-- binary 8-bit ASCII
-- decimal charcodes
-- octal charcodes
-- Morse
-- Baconian
-- ROT13
-- ROT47
-- Caesar/ROT candidates
-- Atbash
-- reverse text when it improves score
-- gzip
-- zlib
-- raw deflate
-- bzip2
-- xz/lzma
-- UTF-16LE / UTF-16BE
+- Hex/base16, binary, decimal charcodes, octal charcodes
+- Base64/base64url, base32, base45, base58, base62, base36, base85/ascii85, base91, base92
+- URL percent encoding, HTML entities, Unicode/JS escapes, quoted-printable
+- gzip, zlib, raw deflate, bzip2, xz/lzma
+- UTF-16LE/UTF-16BE
+- Morse, Baconian, ROT13, ROT47, ROT5/ROT18, Caesar, Atbash
+- Affine, rail fence, simple columnar transposition
+- Brainfuck, Ook
+- UUEncode, XXEncode, yEnc
+- Braille byte patterns, emoji binary, whitespace binary, zero-width Unicode binary
 - JWT header/payload decode
 
-## Hash identifiers
+JSFuck, AAEncode, and JJEncode are identified, but encid does not execute JavaScript for safety.
 
-- MD5 / NTLM candidate
-- SHA1
-- SHA224
-- SHA256
-- SHA384
-- SHA512
-- CRC32 candidate
-- bcrypt
-- Argon2
-- scrypt
-- yescrypt
-- sha512crypt
-- sha256crypt
-- md5crypt
-- Apache apr1
-- WordPress/phpass
-- MySQL5 password hash
-- Django PBKDF2
+## Identifiers
 
-## Encryption/token identifiers
+- Hash shapes: CRC/checksums, MD5/NTLM, SHA1, SHA2, SHA3, Keccak, BLAKE2-sized digests
+- Password hash formats: bcrypt, Argon2, scrypt, yescrypt, sha256crypt, sha512crypt, md5crypt, apr1, phpass, Django PBKDF2, LDAP SSHA, MySQL, NetNTLM, Kerberos, MSSQL, Oracle candidates
+- Crypto/token formats: Fernet, OpenSSL salted, PGP, age, Ansible Vault, SOPS, JWT/JWS, JWE, PEM keys, certificates, signatures
+- File/archive magic: PNG, JPEG, GIF, PDF, ZIP-derived formats, 7z, RAR, gzip, bzip2, xz, ELF, PE, SQLite, pcap, pcapng
 
-- Fernet token
-- OpenSSL salted ciphertext
-- PGP encrypted message
-- JWE compact token
-- JWT/JWS token
-- Ansible Vault
-- age encrypted file
-- PEM private key
-- X.509 certificate
-- high-entropy binary/base64 blobs
+## Confidence Model
 
-## Important limitation
+Each decode attempt gets a structural confidence from the decoder, then scoring adjusts it using:
 
-No identifier is perfect. CTF encodings can intentionally be weird. Use `--all` to see alternate decode chains when the best guess is wrong.
+- strict alphabet and round-trip checks where possible
+- printable/text ratio and UTF-8 validity
+- entropy
+- flag/secret-like patterns
+- output improvement over the previous layer
+- risk penalties for broad or brute-force transforms
+- identifier evidence from decoded output
+
+This does not remove ambiguity, but it makes false positives less likely and easier to audit.
+
+## Current Limits
+
+- Hashes are identified, not cracked.
+- Encryption is identified by structure and entropy, not decrypted without keys.
+- JS-based encodings are not evaluated.
+- Deep file forensics is still future work: steganography, images, audio spectrograms, PCAP stream carving, PDFs, Office macros, nested archives, QR codes, and EXIF extraction are intentionally not deep-analyzed yet.

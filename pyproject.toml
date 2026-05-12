@@ -1,0 +1,47 @@
+[project]
+name = "encid"
+version = "0.2.0"
+description = "Fast recursive decoder and identifier for encodings, hashes, ciphertext, and CTF-style data."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+  { name = "encid maintainers" }
+]
+keywords = [
+  "ctf",
+  "cryptography",
+  "decoder",
+  "forensics",
+  "hash",
+  "identifier",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Security",
+  "Topic :: Utilities",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/encid/encid"
+Issues = "https://github.com/encid/encid/issues"
+
+[project.scripts]
+encid = "encid.encid:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["encid"]
+
+[tool.uv]
+package = true
