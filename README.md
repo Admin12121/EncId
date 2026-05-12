@@ -51,6 +51,12 @@ encid --risky "CLASSICAL_OR_ESOLANG_CTF_TEXT"
 encid --interactive
 ```
 
+Quote inputs that contain shell metacharacters, especially password hashes with `$`:
+
+```bash
+encid '$2b$10$d/J7oricbiXeHkPdELJYLu6UXJ6vK98ftQImJOBpGY3G.lAVRvhW.'
+```
+
 Default mode favors lower false positives. `--risky` enables broader brute-force and highly overlapping decoders such as affine, rail fence, base36/base62/base91/base92, ROT47, and columnar transposition.
 
 ## Project Layout
@@ -87,8 +93,8 @@ JSFuck, AAEncode, and JJEncode are identified, but encid does not execute JavaSc
 
 ## Identifiers
 
-- Hash shapes: CRC/checksums, MD5/NTLM, SHA1, SHA2, SHA3, Keccak, BLAKE2-sized digests
-- Password hash formats: bcrypt, Argon2, scrypt, yescrypt, sha256crypt, sha512crypt, md5crypt, apr1, phpass, Django PBKDF2, LDAP SSHA, MySQL, NetNTLM, Kerberos, MSSQL, Oracle candidates
+- Hash/KDF/key shapes: CRC/checksums, MD5/NTLM-sized values, SHA1, SHA2, SHA3, Keccak, BLAKE2-sized values, raw KDF output, raw keys, and ciphertext-like hex blobs
+- Password hash formats: bcrypt, Argon2, scrypt, yescrypt, sha256crypt, sha512crypt, md5crypt, apr1, phpass, Django PBKDF2, LDAP SSHA, MySQL, NetNTLM, Kerberos, MSSQL, Oracle S: candidates
 - Crypto/token formats: Fernet, OpenSSL salted, PGP, age, Ansible Vault, SOPS, JWT/JWS, JWE, PEM keys, certificates, signatures
 - File/archive magic: PNG, JPEG, GIF, PDF, ZIP-derived formats, 7z, RAR, gzip, bzip2, xz, ELF, PE, SQLite, pcap, pcapng
 
@@ -110,5 +116,7 @@ This does not remove ambiguity, but it makes false positives less likely and eas
 
 - Hashes are identified, not cracked.
 - Encryption is identified by structure and entropy, not decrypted without keys.
+- Raw hex cannot prove its algorithm by length alone. A 128-hex-character value may be SHA512, SHA3-512, BLAKE2b, scrypt/PBKDF output, key material, ciphertext, or random bytes.
+- Morse code loses letter case. If Morse wraps Base64 or another case-sensitive encoding, encid can warn but cannot recover the original case without context.
 - JS-based encodings are not evaluated.
 - Deep file forensics is still future work: steganography, images, audio spectrograms, PCAP stream carving, PDFs, Office macros, nested archives, QR codes, and EXIF extraction are intentionally not deep-analyzed yet.

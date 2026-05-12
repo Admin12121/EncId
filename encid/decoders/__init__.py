@@ -415,6 +415,8 @@ def decode_octal_chars(data: bytes) -> Iterable[DecodeAttempt]:
 
 def decode_decimal_chars(data: bytes) -> Iterable[DecodeAttempt]:
     text = _text(data)
+    if not re.fullmatch(r"\s*-?\d+(?:[\s,;:_|/\\-]+-?\d+)+\s*", text):
+        return []
     numbers = re.findall(r"-?\d+", text)
     if len(numbers) < 3:
         return []

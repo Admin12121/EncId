@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from encid import __version__
-from encid.decoders import decoder_outputs, supported_decoders
+from encid.decoders import decode_atbash, decode_rot13, decoder_outputs, supported_decoders
 from encid.identifiers import (
     decode_jwt,
     identify_all,
@@ -45,6 +46,33 @@ def _has_strong_identifier(detections: list[Detection]) -> bool:
     return any(detection.type in strong_types and detection.confidence >= 0.62 for detection in detections)
 
 
+def _case_lost_base_encoding_warning(best: Candidate) -> str | None:
+    if not best.layers or best.layers[-1].action != "morse":
+        return None
+    text = _decode_for_identification(best.data)
+    compact = re.sub(r"\s+", "", text)
+    if not compact or compact != compact.upper():
+        return None
+    if len(compact) >= 16 and len(compact) % 4 == 0 and re.fullmatch(r"[A-Z0-9+/]+={0,2}", compact):
+        return (
+            "Morse output is uppercase base64-like text. Morse does not preserve letter case, "
+            "and Base64 is case-sensitive, so the original Base64 cannot be recovered exactly without extra context."
+        )
+    return None
+
+
+def _candidate_attempts(candidate: Candidate, options: EngineOptions) -> list[DecodeAttempt]:
+    if not candidate.layers or not FLAG_SHAPE_RE.search(candidate.data):
+        return decoder_outputs(candidate.data, include_risky=options.include_risky)
+
+    attempts: list[DecodeAttempt] = []
+    for decoder in (decode_rot13, decode_atbash):
+        for attempt in decoder(candidate.data):
+            if FLAG_SHAPE_RE.search(attempt.data) or score_text(attempt.data) > candidate.text_score + 12:
+                attempts.append(attempt)
+    return attempts
+
+
 def _attempt_confidence(input_data: bytes, attempt: DecodeAttempt) -> float:
     confidence = score_decode_confidence(input_data, attempt)
     output_text = _decode_for_identification(attempt.data)
@@ -68,9 +96,7 @@ def recursive_decode(raw: bytes, options: EngineOptions) -> list[Candidate]:
     for _depth in range(options.max_depth):
         new_candidates: list[Candidate] = []
         for candidate in beam:
-            if candidate.layers and FLAG_SHAPE_RE.search(candidate.data):
-                continue
-            for attempt in decoder_outputs(candidate.data, include_risky=options.include_risky):
+            for attempt in _candidate_attempts(candidate, options):
                 if attempt.data in seen_bytes:
                     continue
                 seen_bytes.add(attempt.data)
@@ -198,6 +224,11 @@ def build_result(raw: bytes, options: EngineOptions) -> dict:
             printable_ratio(candidate.data),
         )
 
+    warnings = []
+    case_warning = _case_lost_base_encoding_warning(best)
+    if case_warning:
+        warnings.append(case_warning)
+
     return {
         "tool": "encid",
         "version": __version__,
@@ -207,6 +238,7 @@ def build_result(raw: bytes, options: EngineOptions) -> dict:
         "input_printable_ratio": round(printable_ratio(raw), 3),
         "detections": [detection.to_dict() for detection in detections],
         "jwt": jwt,
+        "warnings": warnings,
         "best_chain": candidate_to_dict(best),
         "other_candidates": [
             candidate_to_dict(candidate)
@@ -245,6 +277,11 @@ def output_text(result: dict, *, show_all: bool = False, explain: bool = False, 
     if result.get("jwt"):
         print("\njwt decoded parts:")
         print(json.dumps(result["jwt"], indent=2, ensure_ascii=False))
+
+    if result.get("warnings"):
+        print("\nwarnings:")
+        for warning in result["warnings"]:
+            print(f"  - {warning}")
 
     if chain["layers"]:
         print("\ndecode sequence:")

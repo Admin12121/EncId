@@ -25,12 +25,12 @@ def _det(
 HASH_PATTERNS: tuple[tuple[str, str, float, str], ...] = (
     ("CRC16/checksum candidate", r"^[a-fA-F0-9]{4}$", 0.36, "4 hex chars. Could be a small checksum or ordinary hex."),
     ("CRC32 / Adler32 candidate", r"^[a-fA-F0-9]{8}$", 0.46, "8 hex chars. Could be CRC32, Adler32, a color, an integer, or bytes."),
-    ("MD5 / NTLM / 128-bit digest candidate", r"^[a-fA-F0-9]{32}$", 0.64, "32 hex chars. Common 128-bit hash shape, but also valid random hex."),
-    ("SHA1 / RIPEMD160 candidate", r"^[a-fA-F0-9]{40}$", 0.68, "40 hex chars. Commonly SHA1 or RIPEMD160."),
-    ("SHA224 / SHA3-224 candidate", r"^[a-fA-F0-9]{56}$", 0.66, "56 hex chars. Could be SHA224, SHA3-224, or another 224-bit digest."),
-    ("SHA256 / SHA3-256 / BLAKE2s / Keccak candidate", r"^(?:0x)?[a-fA-F0-9]{64}$", 0.68, "64 hex chars. Common 256-bit digest or key material shape."),
-    ("SHA384 / SHA3-384 candidate", r"^[a-fA-F0-9]{96}$", 0.66, "96 hex chars. Common 384-bit digest shape."),
-    ("SHA512 / SHA3-512 / BLAKE2b candidate", r"^[a-fA-F0-9]{128}$", 0.68, "128 hex chars. Common 512-bit digest shape."),
+    ("128-bit hex digest/key candidate", r"^[a-fA-F0-9]{32}$", 0.64, "32 hex chars. Could be MD5, NTLM, a UUID-sized value, key material, ciphertext, or random bytes."),
+    ("160-bit hex digest candidate", r"^[a-fA-F0-9]{40}$", 0.66, "40 hex chars. Could be SHA1, RIPEMD160, or another 160-bit value."),
+    ("224-bit hex digest/KDF candidate", r"^[a-fA-F0-9]{56}$", 0.62, "56 hex chars. Could be SHA224, SHA3-224, KDF output, key material, or ciphertext."),
+    ("256-bit hex digest/KDF/key candidate", r"^(?:0x)?[a-fA-F0-9]{64}$", 0.64, "64 hex chars. Could be SHA256, SHA3-256, BLAKE2s, Keccak, a 256-bit key, KDF output, or ciphertext."),
+    ("384-bit hex digest/KDF candidate", r"^[a-fA-F0-9]{96}$", 0.62, "96 hex chars. Could be SHA384, SHA3-384, KDF output, key material, or ciphertext."),
+    ("512-bit hex digest/KDF/key candidate", r"^[a-fA-F0-9]{128}$", 0.64, "128 hex chars. Could be SHA512, SHA3-512, BLAKE2b, scrypt/PBKDF output, a 512-bit key, or ciphertext."),
     ("bcrypt", r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$", 0.96, "bcrypt modular crypt format."),
     ("Argon2 PHC", r"^\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\$", 0.96, "Argon2 PHC string format."),
     ("scrypt PHC/passlib", r"^\$(?:scrypt|7)\$", 0.88, "scrypt encoded password hash format."),
@@ -46,7 +46,7 @@ HASH_PATTERNS: tuple[tuple[str, str, float, str], ...] = (
     ("NetNTLMv1/v2 candidate", r"^[^:]+::?[^:]*:[a-fA-F0-9]{16,32}:[a-fA-F0-9]{32,}:.+", 0.82, "Windows challenge-response hash format."),
     ("Kerberos hash candidate", r"^\$krb5(?:asrep|tgs)\$", 0.92, "Kerberos hash format used by cracking tools."),
     ("MSSQL password hash candidate", r"^0x0100[a-fA-F0-9]{88,}$", 0.86, "MSSQL password hash prefix."),
-    ("Oracle hash candidate", r"^(?:S:)?[a-fA-F0-9]{40,160}(?::[a-fA-F0-9]+)?$", 0.42, "Could be Oracle-style hash material, but overlaps with hex blobs."),
+    ("Oracle 11g/12c hash candidate", r"^S:[a-fA-F0-9]{60}(?::[a-fA-F0-9]+)?$", 0.74, "Oracle S: password hash format."),
 )
 
 
@@ -56,6 +56,14 @@ def identify_hash(text: str) -> list[Detection]:
     for name, pattern, confidence, reason in HASH_PATTERNS:
         if re.fullmatch(pattern, value):
             out.append(_det("hash", name, confidence, reason + " Hashes are one-way; encid identifies shape only.", f"length={len(value)}"))
+    if re.fullmatch(r"[aby][./A-Za-z0-9]{52}", value):
+        out.append(_det(
+            "warning",
+            "possible shell-expanded bcrypt hash",
+            0.52,
+            "This looks like a bcrypt body without the $2x$cost$ prefix. If you typed a bcrypt hash in a shell, wrap it in single quotes so $2b, $10, and similar parts are not expanded.",
+            f"length={len(value)}",
+        ))
     return out
 
 
@@ -197,6 +205,24 @@ def identify_crypto_or_tokens(text: str, raw: bytes) -> list[Detection]:
     if re.fullmatch(r"[A-Za-z0-9+/]{43}=", compact):
         out.append(_det("key", "32-byte base64 key candidate", 0.58, "44-character base64 string can be a raw 256-bit key."))
 
+    if len(compact) >= 32 and len(compact) % 2 == 0 and re.fullmatch(r"[a-fA-F0-9]+", compact):
+        try:
+            decoded = bytes.fromhex(compact[2:] if compact.startswith(("0x", "0X")) else compact)
+        except ValueError:
+            decoded = b""
+        if decoded:
+            decoded_entropy = entropy(decoded)
+            decoded_printable = printable_ratio(decoded)
+            if decoded_entropy >= 4.7 and decoded_printable < 0.55:
+                out.append(_det(
+                    "encryption",
+                    "hex-encoded high-entropy blob",
+                    0.46,
+                    "Decoded bytes look random. Could be ciphertext, KDF output, compressed data, a raw key, or random bytes; algorithm cannot be proven from hex alone.",
+                    f"bytes={len(decoded)}",
+                    f"decoded_entropy={decoded_entropy:.2f}",
+                ))
+
     if len(raw) >= 32 and entropy(raw) > 7.2 and printable_ratio(raw) < 0.40:
         out.append(_det("encryption", "high-entropy binary blob", 0.42, "Random-looking bytes. Could be ciphertext, compressed data, or a binary file.", f"entropy={entropy(raw):.2f}"))
     if len(compact) >= 64 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", compact) and entropy(compact.encode()) > 5.0:
@@ -274,4 +300,9 @@ def identify_all(text: str, raw: bytes) -> list[Detection]:
             continue
         seen.add(key)
         unique.append(detection)
+    if any(detection.type in {"hash", "key", "certificate", "token"} and detection.confidence >= 0.90 for detection in unique):
+        unique = [
+            detection for detection in unique
+            if detection.confidence >= 0.55 or detection.type not in {"encoding", "cipher", "esolang"}
+        ]
     return sorted(unique, key=lambda item: item.confidence, reverse=True)

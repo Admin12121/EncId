@@ -87,6 +87,49 @@ class EncidTests(unittest.TestCase):
             ["latin1-codepoint-bytes", "bit-rotate-right/1"],
         )
 
+    def test_bcrypt_is_identified_and_not_decoded(self) -> None:
+        result = self.analyze("$2b$10$d/J7oricbiXeHkPdELJYLu6UXJ6vK98ftQImJOBpGY3G.lAVRvhW.")
+        self.assertEqual(result["type"], "hash")
+        self.assertEqual(result["best_chain"]["layers"], [])
+        self.assertEqual(result["detections"][0]["name"], "bcrypt")
+
+    def test_shell_expanded_bcrypt_body_warns(self) -> None:
+        result = self.analyze("b/J7oricbiXeHkPdELJYLu6UXJ6vK98ftQImJOBpGY3G.lAVRvhW.")
+        self.assertIn("possible shell-expanded bcrypt hash", [detection["name"] for detection in result["detections"]])
+
+    def test_raw_512_bit_hex_is_labeled_ambiguous_kdf_material(self) -> None:
+        value = "38124edd264f626f5dcd5061ed11d7bdae4f5bb1096955bf4a83bf4b7fe98a21ecf2bc864dbc5b561c2d84a83ab46cf2b547ebf44a0a2eff253559b051986b64"
+        result = self.analyze(value)
+        names = [detection["name"] for detection in result["detections"]]
+        self.assertIn("512-bit hex digest/KDF/key candidate", names)
+
+    def test_non_digest_size_hex_blob_is_not_oracle_hash(self) -> None:
+        value = "87c45e295ff2b64a941544ca13f805b9d6c8d05fb3af8ccd3c438629eaecf5af18db34f41642bd3f5f9ab68dc9f5cf6b23d7818c537f2c20"
+        result = self.analyze(value)
+        self.assertEqual(result["type"], "encryption")
+        self.assertNotIn("Oracle hash candidate", [detection["name"] for detection in result["detections"]])
+
+    def test_morse_case_loss_warns_for_base64_like_output(self) -> None:
+        value = ".--. ..--- ----. --.. --.- ..- --.- ..- .--. --.. -.-- .-- .-.. -.- --. -- -. .--- .---- .--- --- - .. ... .--. ...-- .. ...- .--. ...-- . -.-. --.- ..- .. ----- -. .--- ----. .... -.- ..--- .- -.-. .--. - ..- -.-- .--. -.-- ----. -.-. .--. .---- ----. -.-- .-.. -.- .- ..... -.- ...-- . .. -.- ..--- .-- .-.. -- .--- ... . ... -.. -...- -...-"
+        result = self.analyze(value)
+        self.assertTrue(result["warnings"])
+        self.assertIn("Morse does not preserve letter case", result["warnings"][0])
+
+    def test_flag_shaped_rot13_output_can_continue(self) -> None:
+        plain = "softwarica{simple_substitution_cipher_is_easy_to_break}"
+        rot13_text = codecs.decode(plain, "rot_13")
+        hex_text = " ".join(f"{byte:02x}" for byte in rot13_text.encode())
+        charcode_hex = " ".join(f"{ord(char):x}" for char in hex_text)
+        encoded = base64.b32encode(charcode_hex.encode()).decode()
+
+        result = self.analyze(encoded)
+
+        self.assertEqual(result["best_chain"]["final_text"], plain)
+        self.assertEqual(
+            [layer["action"] for layer in result["best_chain"]["layers"]],
+            ["base32", "hex/base16", "hex/base16", "rot13"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
