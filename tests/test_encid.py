@@ -19,13 +19,17 @@ class EncidTests(unittest.TestCase):
 
     def test_hash_shaped_hex_is_not_overdecoded(self) -> None:
         result = self.analyze("5d41402abc4b2a76b9719d911017c592")
-        self.assertEqual(result["type"], "hash")
+        self.assertEqual(result["type"], "ambiguous")
         self.assertEqual(result["best_chain"]["layers"], [])
+        self.assertIn("raw 128-bit hex material", [detection["name"] for detection in result["detections"]])
+        self.assertNotIn("cipher", [detection["type"] for detection in result["detections"]])
+        self.assertTrue(any("Raw fixed-length hex is ambiguous" in warning for warning in result["warnings"]))
 
     def test_hex_flag_decodes_despite_hash_overlap(self) -> None:
         result = self.analyze("7069636f4354467b6865785f746573747d")
         self.assertEqual(result["type"], "encoded")
         self.assertEqual(result["best_chain"]["final_text"], "picoCTF{hex_test}")
+        self.assertNotIn("cipher", [detection["type"] for detection in result["detections"]])
 
     def test_url_then_rot13(self) -> None:
         result = self.analyze("uggcf%3A%2F%2Frknzcyr.pbz")
@@ -101,13 +105,20 @@ class EncidTests(unittest.TestCase):
         value = "38124edd264f626f5dcd5061ed11d7bdae4f5bb1096955bf4a83bf4b7fe98a21ecf2bc864dbc5b561c2d84a83ab46cf2b547ebf44a0a2eff253559b051986b64"
         result = self.analyze(value)
         names = [detection["name"] for detection in result["detections"]]
-        self.assertIn("512-bit hex digest/KDF/key candidate", names)
+        self.assertEqual(result["type"], "ambiguous")
+        self.assertIn("raw 512-bit hex material", names)
+        self.assertNotIn("cipher", [detection["type"] for detection in result["detections"]])
 
     def test_non_digest_size_hex_blob_is_not_oracle_hash(self) -> None:
         value = "87c45e295ff2b64a941544ca13f805b9d6c8d05fb3af8ccd3c438629eaecf5af18db34f41642bd3f5f9ab68dc9f5cf6b23d7818c537f2c20"
         result = self.analyze(value)
-        self.assertEqual(result["type"], "encryption")
+        self.assertEqual(result["type"], "encryption-candidate")
         self.assertNotIn("Oracle hash candidate", [detection["name"] for detection in result["detections"]])
+
+    def test_specific_identifier_outranks_raw_hex_material(self) -> None:
+        result = self.analyze("0x742d35Cc6634C0532925a3b844Bc454e4438f44e")
+        self.assertEqual(result["type"], "identifier")
+        self.assertIn("Ethereum address", [detection["name"] for detection in result["detections"]])
 
     def test_morse_case_loss_warns_for_base64_like_output(self) -> None:
         value = ".--. ..--- ----. --.. --.- ..- --.- ..- .--. --.. -.-- .-- .-.. -.- --. -- -. .--- .---- .--- --- - .. ... .--. ...-- .. ...- .--. ...-- . -.-. --.- ..- .. ----- -. .--- ----. .... -.- ..--- .- -.-. .--. - ..- -.-- .--. -.-- ----. -.-. .--. .---- ----. -.-- .-.. -.- .- ..... -.- ...-- . .. -.- ..--- .-- .-.. -- .--- ... . ... -.. -...- -...-"
@@ -129,6 +140,10 @@ class EncidTests(unittest.TestCase):
             [layer["action"] for layer in result["best_chain"]["layers"]],
             ["base32", "hex/base16", "hex/base16", "rot13"],
         )
+
+    def test_plain_english_is_not_classical_cipher_signal(self) -> None:
+        result = self.analyze("this is normal readable text with several common english words")
+        self.assertNotIn("cipher", [detection["type"] for detection in result["detections"]])
 
 
 if __name__ == "__main__":

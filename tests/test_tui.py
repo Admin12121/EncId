@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from encid.encid import EngineOptions, build_result
-from encid.tui import _help_lines, _result_lines
+from encid.tui import _command_suggestions, _help_lines, _is_partial_command, _result_lines
 
 
 class TuiRenderTests(unittest.TestCase):
@@ -23,6 +23,24 @@ class TuiRenderTests(unittest.TestCase):
         self.assertIn("/help", rendered)
         self.assertIn("/bye", rendered)
         self.assertIn("/risky", rendered)
+
+    def test_command_suggestions_filter_on_slash_input(self) -> None:
+        self.assertEqual(_command_suggestions(""), [])
+        self.assertIn(("/help", "show commands"), _command_suggestions("/"))
+        self.assertEqual(_command_suggestions("/cl"), [("/clear", "clear the console")])
+
+    def test_decrypt_suggestions_are_stateful(self) -> None:
+        locked = {"decrypt_enabled": False, "decrypt_type": None}
+        unlocked = {"decrypt_enabled": True, "decrypt_type": None}
+
+        self.assertEqual(_command_suggestions("/type", locked), [("/decrypt", "start password/key decrypt or hash verify")])
+        self.assertIn(("/type aes-256-cbc", "decrypt/verify type"), _command_suggestions("/type aes", unlocked))
+
+    def test_partial_command_detection_for_popup_accept(self) -> None:
+        self.assertTrue(_is_partial_command("/"))
+        self.assertTrue(_is_partial_command("/cl"))
+        self.assertFalse(_is_partial_command("/clear"))
+        self.assertFalse(_is_partial_command("/depth 8"))
 
 
 if __name__ == "__main__":

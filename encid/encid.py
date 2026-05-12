@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import re
 import sys
@@ -14,6 +15,7 @@ from encid.identifiers import (
     identify_all,
     identify_crypto_or_tokens,
     identify_hash,
+    identify_hex_material,
     magic_identify,
 )
 from encid.models import Candidate, DecodeAttempt, Detection, Layer, clamp, confidence_label
@@ -43,7 +45,11 @@ def _decode_for_identification(data: bytes) -> str:
 
 def _has_strong_identifier(detections: list[Detection]) -> bool:
     strong_types = {"hash", "encryption", "key", "certificate", "archive", "file", "capture", "database"}
-    return any(detection.type in strong_types and detection.confidence >= 0.62 for detection in detections)
+    return any(
+        (detection.type in strong_types and detection.confidence >= 0.62)
+        or (detection.type == "material" and detection.confidence >= 0.55)
+        for detection in detections
+    )
 
 
 def _case_lost_base_encoding_warning(best: Candidate) -> str | None:
@@ -79,6 +85,7 @@ def _attempt_confidence(input_data: bytes, attempt: DecodeAttempt) -> float:
     output_detections = (
         magic_identify(attempt.data)
         + identify_hash(output_text)
+        + identify_hex_material(output_text)
         + identify_crypto_or_tokens(output_text, attempt.data)
     )
     if any(detection.confidence >= 0.80 for detection in output_detections):
@@ -107,6 +114,7 @@ def recursive_decode(raw: bytes, options: EngineOptions) -> list[Candidate]:
                 identifiable = bool(
                     magic_identify(attempt.data)
                     or identify_hash(output_text)
+                    or identify_hex_material(output_text)
                     or identify_crypto_or_tokens(output_text, attempt.data)
                 )
                 good = is_good_text(attempt.data) or bool(FLAG_SHAPE_RE.search(attempt.data))
@@ -187,10 +195,14 @@ def classify_final(input_text: str, input_raw: bytes, best: Candidate) -> tuple[
         result_type = "encoded"
     elif any(detection.type == "hash" for detection in unique):
         result_type = "hash"
-    elif any(detection.type == "encryption" for detection in unique):
+    elif any(detection.type == "encryption" and detection.confidence >= 0.80 for detection in unique):
         result_type = "encryption"
-    elif any(detection.type in {"token", "key", "certificate", "signature", "file", "archive", "capture", "database"} for detection in unique):
+    elif any(detection.type in {"token", "key", "certificate", "signature", "file", "archive", "capture", "database", "identifier"} for detection in unique):
         result_type = "identifier"
+    elif any(detection.type == "material" for detection in unique):
+        result_type = "ambiguous"
+    elif any(detection.type == "encryption" for detection in unique):
+        result_type = "encryption-candidate"
     elif any(detection.type == "encoding" and detection.confidence >= 0.55 for detection in unique):
         result_type = "encoding-candidate"
     else:
@@ -228,6 +240,14 @@ def build_result(raw: bytes, options: EngineOptions) -> dict:
     case_warning = _case_lost_base_encoding_warning(best)
     if case_warning:
         warnings.append(case_warning)
+    if result_type == "ambiguous" and any(detection.type == "material" and "hex" in detection.name for detection in detections):
+        warnings.append(
+            "Raw fixed-length hex is ambiguous: encid can identify width and shape, but cannot prove MD5/SHA/BLAKE/KDF/key/ciphertext/random without external metadata."
+        )
+    if result_type != "encoded" and any(detection.type == "cipher" for detection in detections):
+        warnings.append(
+            "Classical cipher detections are weak heuristics. Treat them as search hints unless a decode chain produces readable plaintext or known-format output."
+        )
 
     return {
         "tool": "encid",
@@ -248,6 +268,7 @@ def build_result(raw: bytes, options: EngineOptions) -> dict:
         "notes": [
             "Hashes are one-way: encid identifies hash shapes but does not crack them.",
             "Encryption is identified by structure, signatures, and entropy; keys are required for decryption.",
+            "Raw digest-length hex is reported as ambiguous material unless a structured hash format is present.",
             "Ambiguous transforms are down-ranked unless output evidence is strong. Use --risky for broader CTF brute force.",
         ],
     }
@@ -457,7 +478,94 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_decrypt_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="encid decrypt",
+        description="Verify password hashes or decrypt supported ciphertext when the password/key is known.",
+    )
+    parser.add_argument("value", nargs="*", help="hash or ciphertext")
+    parser.add_argument("--type", "-t", dest="type_name", help="bcrypt, sha256, xor, aes-256-cbc, openssl-aes-256-cbc, etc.")
+    parser.add_argument("--password", "-p", help="password/key text. Prefer --ask-password to avoid shell history.")
+    parser.add_argument("--ask-password", action="store_true", help="prompt for password without echo")
+    parser.add_argument("--encoding", choices=["auto", "hex", "base64", "raw"], default="auto", help="ciphertext input encoding")
+    parser.add_argument("--key-hex", help="raw cipher key as hex; bypasses password KDF")
+    parser.add_argument("--iv-hex", help="IV/nonce as hex")
+    parser.add_argument("--salt-hex", help="KDF salt as hex")
+    parser.add_argument("--tag-hex", help="GCM/AEAD authentication tag as hex")
+    parser.add_argument("--kdf", choices=["auto", "raw", "sha256", "pbkdf2-sha256"], default="auto", help="password-to-key derivation")
+    parser.add_argument("--iterations", type=int, default=100_000, help="PBKDF2 iterations")
+    parser.add_argument("--no-padding", action="store_true", help="do not remove PKCS7 padding for block modes")
+    parser.add_argument("--json", action="store_true", help="JSON output")
+    parser.add_argument("--list-types", action="store_true", help="list supported decrypt/verify types")
+    return parser
+
+
+def output_password_result(result: dict) -> None:
+    print(f"operation: {result['operation']}")
+    print(f"type: {result['type']}")
+    print(f"status: {result['status']}")
+    print(f"success: {'yes' if result['ok'] else 'no'}")
+    print(f"confidence: {result['confidence']:.3f}")
+    if result.get("evidence"):
+        print("\nevidence:")
+        for item in result["evidence"]:
+            if item.startswith("preview="):
+                continue
+            print(f"  - {item}")
+    if result.get("warnings"):
+        print("\nwarnings:")
+        for warning in result["warnings"]:
+            print(f"  - {warning}")
+    if result.get("output"):
+        print("\nfinal:")
+        print(result["output"])
+
+
+def run_decrypt_cli(argv: list[str]) -> int:
+    from encid.crypto import password_operation, supported_types
+
+    parser = build_decrypt_parser()
+    args = parser.parse_args(argv)
+
+    if args.list_types:
+        for item in supported_types():
+            print(item)
+        return 0
+
+    value = " ".join(args.value).strip()
+    if not value:
+        parser.error("provide a hash or ciphertext")
+
+    password = args.password
+    if args.ask_password or password is None:
+        password = getpass.getpass("password/key: ")
+
+    result = password_operation(
+        value,
+        password,
+        type_name=args.type_name,
+        encoding=args.encoding,
+        key_hex=args.key_hex,
+        iv_hex=args.iv_hex,
+        salt_hex=args.salt_hex,
+        tag_hex=args.tag_hex,
+        kdf=args.kdf,
+        iterations=max(1, args.iterations),
+        no_padding=args.no_padding,
+    ).to_dict()
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        output_password_result(result)
+    return 0 if result["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "decrypt":
+        return run_decrypt_cli(argv[1:])
+
     parser = build_parser()
     args = parser.parse_args(argv)
 

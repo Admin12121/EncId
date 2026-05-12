@@ -9,9 +9,30 @@ from dataclasses import dataclass
 from textwrap import wrap
 
 from encid import __version__
+from encid.crypto import PasswordResult, normalize_type, password_operation, supported_types
 from encid.encid import EngineOptions, build_result
 
 SPINNERS = ("|", "/", "-", "\\")
+COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/help", "show commands"),
+    ("/bye", "exit"),
+    ("/clear", "clear the console"),
+    ("/risky", "enable broader decoders"),
+    ("/safe", "disable risky decoders"),
+    ("/all", "toggle alternate chains"),
+    ("/explain", "toggle reasons and evidence"),
+    ("/json", "toggle JSON rendering"),
+    ("/depth", "set recursive decode depth"),
+    ("/decrypt", "start password/key decrypt or hash verify"),
+    ("/type", "select decrypt/verify type"),
+    ("/passwd", "enter password/key without echo"),
+)
+
+TYPE_COMMANDS: tuple[tuple[str, str], ...] = tuple(
+    (f"/type {item}", "decrypt/verify type")
+    for item in supported_types()
+    if item != "auto"
+)
 
 
 @dataclass
@@ -23,7 +44,10 @@ class TuiOptions:
 
 
 def _clip(text: object, width: int) -> str:
-    value = str(text).replace("\r", "\\r").replace("\n", "\\n")
+    value = "".join(
+        char if (ord(char) >= 32 and ord(char) != 127) else f"\\x{ord(char):02x}"
+        for char in str(text).replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    )
     if width <= 0:
         return ""
     if len(value) <= width:
@@ -165,16 +189,44 @@ def _risk_score(layers: list[dict]) -> float:
 def _help_lines(width: int) -> list[str]:
     return _box("HELP", [
         "Paste a value and press Enter to analyze it.",
-        "/help      show commands",
-        "/bye       exit",
-        "/clear     clear the console",
-        "/risky     enable broad/brute-force decoders",
-        "/safe      disable risky decoders",
-        "/all       toggle alternate candidate chains",
-        "/explain   toggle reasons and evidence",
-        "/json      toggle JSON result rendering",
-        "/depth N   set max recursive decode depth",
+        *[f"{command:<10} {description}" for command, description in COMMANDS],
     ], width)
+
+
+def _command_suggestions(text: str, state: dict | None = None) -> list[tuple[str, str]]:
+    if not text.startswith("/"):
+        return []
+    if text.startswith("/type"):
+        if state is not None and not state.get("decrypt_enabled"):
+            return [("/decrypt", "start password/key decrypt or hash verify")]
+        if text == "/type":
+            return [("/type ", "show supported decrypt/verify types")]
+        matches = [(command, description) for command, description in TYPE_COMMANDS if command.startswith(text)]
+        return matches or list(TYPE_COMMANDS)
+    if text.startswith("/passwd"):
+        if state is not None and not state.get("decrypt_type"):
+            return [("/type ", "select decrypt/verify type first")]
+        return [("/passwd", "enter password/key without echo")]
+    commands = list(COMMANDS)
+    if state is not None:
+        if not state.get("decrypt_enabled"):
+            commands = [(command, description) for command, description in commands if command not in {"/type", "/passwd"}]
+        elif not state.get("decrypt_type"):
+            commands = [(command, description) for command, description in commands if command != "/passwd"]
+    command_part = text.split(maxsplit=1)[0]
+    matches = [(command, description) for command, description in commands if command.startswith(command_part)]
+    return matches or commands
+
+
+def _is_partial_command(text: str) -> bool:
+    if not text.startswith("/") or " " in text:
+        return False
+    commands = {command for command, _description in COMMANDS}
+    return text not in commands
+
+
+def _accepts_suggestion_on_enter(text: str, suggestions: list[tuple[str, str]]) -> bool:
+    return bool(suggestions) and (_is_partial_command(text) or text == "/type " or text.startswith("/type "))
 
 
 def run_tui(options: TuiOptions, initial_value: str | None = None) -> int:
@@ -199,6 +251,12 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
         "lines": _welcome_lines(max(72, stdscr.getmaxyx()[1] - 2)),
         "scroll": 0,
         "pending": initial_value,
+        "last_input": None,
+        "last_result": None,
+        "password_offer": False,
+        "decrypt_enabled": False,
+        "decrypt_target": None,
+        "decrypt_type": None,
     }
 
     while True:
@@ -206,7 +264,13 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
             value = state["pending"]
             state["pending"] = None
             if value.strip():
-                state["lines"].extend(_process_value(stdscr, options, value, state["lines"]))
+                rendered, result = _process_value(stdscr, options, value, state["lines"])
+                state["lines"].extend(rendered)
+                state["last_input"] = value
+                state["last_result"] = result
+                state["password_offer"] = _should_offer_password(result)
+                if state["password_offer"]:
+                    state["lines"].append("log: password/key available? type y to verify/decrypt, n to skip")
                 state["scroll"] = 0
             continue
 
@@ -216,6 +280,15 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
         command = command.strip()
         if not command:
             continue
+        lowered = command.lower()
+        if state.get("password_offer") and lowered in {"y", "yes"}:
+            state["password_offer"] = False
+            _start_password_offer(stdscr, options, state)
+            continue
+        if state.get("password_offer") and lowered in {"n", "no"}:
+            state["password_offer"] = False
+            state["lines"].append("log: password prompt skipped")
+            continue
         if command in {"/bye", "/quit", "/exit", ":q", ":quit"}:
             return 0
         if command == "/help":
@@ -224,6 +297,10 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
             continue
         if command == "/clear":
             state["lines"] = _welcome_lines(max(72, stdscr.getmaxyx()[1] - 2))
+            state["password_offer"] = False
+            state["decrypt_enabled"] = False
+            state["decrypt_target"] = None
+            state["decrypt_type"] = None
             state["scroll"] = 0
             continue
         if command == "/risky":
@@ -255,6 +332,45 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
             options.engine = EngineOptions(depth, options.engine.beam_size, options.engine.include_risky, options.engine.min_confidence)
             state["lines"].append(f"log: max depth set to {depth}")
             continue
+        if command == "/decrypt" or command.startswith("/decrypt "):
+            target = command.split(None, 1)[1] if " " in command else state.get("last_input")
+            if not target:
+                state["lines"].append("error: analyze or pass ciphertext/hash before /decrypt")
+                continue
+            state["decrypt_enabled"] = True
+            state["decrypt_target"] = target
+            state["decrypt_type"] = _auto_type_from_result(state.get("last_result")) if target == state.get("last_input") else None
+            last_result = state.get("last_result") or {}
+            if state["decrypt_type"] and last_result.get("type") == "hash":
+                _prompt_password_and_run(stdscr, options, state)
+            else:
+                state["lines"].append("log: decrypt mode enabled; choose /type <type>")
+            continue
+        if command.startswith("/type"):
+            if not state.get("decrypt_enabled"):
+                state["lines"].append("error: run /decrypt before /type")
+                continue
+            parts = command.split(maxsplit=1)
+            if len(parts) == 1:
+                state["lines"].append("error: choose a type, for example /type aes-256-cbc")
+                continue
+            chosen = normalize_type(parts[1])
+            if chosen not in supported_types():
+                state["lines"].append(f"error: unsupported type {chosen}")
+                continue
+            state["decrypt_type"] = chosen
+            state["lines"].append(f"log: type set to {chosen}; password/key prompt opened")
+            _prompt_password_and_run(stdscr, options, state)
+            continue
+        if command == "/passwd":
+            if not state.get("decrypt_enabled"):
+                state["lines"].append("error: run /decrypt before /passwd")
+                continue
+            if not state.get("decrypt_type"):
+                state["lines"].append("error: choose /type before /passwd")
+                continue
+            _prompt_password_and_run(stdscr, options, state)
+            continue
 
         state["pending"] = command
 
@@ -270,7 +386,7 @@ def _welcome_lines(width: int) -> list[str]:
     ]
 
 
-def _process_value(stdscr: curses.window, options: TuiOptions, value: str, existing_lines: list[str]) -> list[str]:
+def _process_value(stdscr: curses.window, options: TuiOptions, value: str, existing_lines: list[str]) -> tuple[list[str], dict]:
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(build_result, value.encode(), options.engine)
         frame = 0
@@ -285,13 +401,156 @@ def _process_value(stdscr: curses.window, options: TuiOptions, value: str, exist
         rendered = json.dumps(result, indent=2, ensure_ascii=False).splitlines()
     else:
         rendered = _result_lines(result, width, show_all=options.show_all, explain=options.explain)
-    return ["", f"input: {_clip(value, width - 8)}", *rendered]
+    return ["", f"input: {_clip(value, width - 8)}", *rendered], result
+
+
+def _should_offer_password(result: dict | None) -> bool:
+    if not result:
+        return False
+    if result.get("type") not in {"hash", "encryption"}:
+        return False
+    chain = result.get("best_chain", {})
+    if float(chain.get("confidence", 0.0)) < 0.92:
+        return False
+    detections = result.get("detections") or []
+    return bool(detections and float(detections[0].get("confidence", 0.0)) >= 0.90)
+
+
+def _auto_type_from_result(result: dict | None) -> str | None:
+    if not result:
+        return None
+    for detection in result.get("detections") or []:
+        name = str(detection.get("name", "")).lower()
+        if name == "bcrypt":
+            return "bcrypt"
+        if name.startswith("django pbkdf2"):
+            return "django-pbkdf2-sha256" if "256" in name else "django-pbkdf2-sha1"
+        if name.startswith("ldap"):
+            return "ldap-ssha" if "salted" in name or "ssha" in name else "ldap-sha"
+        if "openssl salted" in name:
+            return "openssl-aes-256-cbc"
+        if "fernet" in name:
+            return "fernet"
+    return None
+
+
+def _start_password_offer(stdscr: curses.window, options: TuiOptions, state: dict) -> None:
+    target = state.get("last_input")
+    if not target:
+        state["lines"].append("error: no previous input available")
+        return
+    state["decrypt_enabled"] = True
+    state["decrypt_target"] = target
+    state["decrypt_type"] = _auto_type_from_result(state.get("last_result"))
+    if state["decrypt_type"]:
+        _prompt_password_and_run(stdscr, options, state)
+    else:
+        state["lines"].append("log: choose /type <type>, then encid will ask for the password/key")
+
+
+def _prompt_password_and_run(stdscr: curses.window, options: TuiOptions, state: dict) -> None:
+    target = state.get("decrypt_target")
+    typ = state.get("decrypt_type")
+    if not target or not typ:
+        state["lines"].append("error: decrypt target and type are required")
+        return
+    secret = _read_secret(stdscr, state["lines"], f"/passwd {typ}")
+    if secret is None:
+        state["lines"].append("log: password prompt cancelled")
+        return
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(password_operation, target, secret, type_name=typ)
+        frame = 0
+        while not future.done():
+            _render(stdscr, state["lines"], "", processing=f"{typ} {SPINNERS[frame % len(SPINNERS)]}")
+            frame += 1
+            time.sleep(0.08)
+        result = future.result()
+    state["lines"].extend(["", *_password_result_lines(result, max(72, stdscr.getmaxyx()[1] - 2))])
+    state["scroll"] = 0
+
+
+def _password_result_lines(result: PasswordResult, width: int) -> list[str]:
+    data = result.to_dict()
+    rows = [
+        f"OPERATION    {data['operation'].upper()}",
+        f"TYPE         {str(data['type']).upper()}",
+        f"STATUS       {data['status']}",
+        f"SUCCESS      {'YES' if data['ok'] else 'NO'}",
+        f"CONFIDENCE   {data['confidence']:.3f}",
+    ]
+    lines = _box("PASSWORD RESULT", rows, width)
+    if data.get("evidence"):
+        evidence = [item for item in data["evidence"] if not str(item).startswith("preview=")]
+        lines.extend(["", *_box("EVIDENCE", evidence[:8], width)])
+    if data.get("warnings"):
+        warning_rows: list[str] = []
+        for warning in data["warnings"]:
+            warning_rows.extend(wrap(warning, max(20, width - 4)))
+        lines.extend(["", *_box("WARNINGS", warning_rows, width)])
+    if data.get("output"):
+        final_rows = wrap(data["output"], max(20, width - 4)) or [""]
+        lines.extend(["", *_box("DECRYPTED", final_rows, width)])
+    return lines
 
 
 def _read_command(stdscr: curses.window, options: TuiOptions, state: dict) -> str | None:
     text = ""
+    selected = 0
     while True:
-        _render(stdscr, state["lines"], text, scroll=state["scroll"])
+        suggestions = _command_suggestions(text, state)
+        if suggestions:
+            selected %= len(suggestions)
+        else:
+            selected = 0
+        _render(stdscr, state["lines"], text, scroll=state["scroll"], suggestions=suggestions, selected_suggestion=selected)
+        key = stdscr.get_wch()
+        if isinstance(key, str):
+            if key in {"\n", "\r"}:
+                if _accepts_suggestion_on_enter(text, suggestions):
+                    command = suggestions[selected][0]
+                    if command == "/depth":
+                        text = "/depth "
+                        continue
+                    if command == "/type ":
+                        text = "/type "
+                        continue
+                    return command
+                return text
+            if key == "\x03":
+                return None
+            if key in {"\x7f", "\b"}:
+                text = text[:-1]
+                continue
+            if key == "\x15":
+                text = ""
+                continue
+            if key == "\t" and suggestions:
+                command = suggestions[selected][0]
+                text = command + (" " if command in {"/depth", "/type"} else "")
+                continue
+            if key.isprintable():
+                text += key
+                selected = 0
+                continue
+        elif key == curses.KEY_BACKSPACE:
+            text = text[:-1]
+        elif key == curses.KEY_RESIZE:
+            continue
+        elif key == curses.KEY_DOWN and suggestions:
+            selected = (selected + 1) % len(suggestions)
+        elif key == curses.KEY_UP and suggestions:
+            selected = (selected - 1) % len(suggestions)
+        elif key == curses.KEY_PPAGE:
+            state["scroll"] = min(state["scroll"] + 8, max(0, len(state["lines"]) - 1))
+        elif key == curses.KEY_NPAGE:
+            state["scroll"] = max(0, state["scroll"] - 8)
+
+
+def _read_secret(stdscr: curses.window, lines: list[str], label: str) -> str | None:
+    text = ""
+    while True:
+        _render(stdscr, lines, f"{label} {'*' * len(text)}")
         key = stdscr.get_wch()
         if isinstance(key, str):
             if key in {"\n", "\r"}:
@@ -311,13 +570,17 @@ def _read_command(stdscr: curses.window, options: TuiOptions, state: dict) -> st
             text = text[:-1]
         elif key == curses.KEY_RESIZE:
             continue
-        elif key == curses.KEY_PPAGE:
-            state["scroll"] = min(state["scroll"] + 8, max(0, len(state["lines"]) - 1))
-        elif key == curses.KEY_NPAGE:
-            state["scroll"] = max(0, state["scroll"] - 8)
 
 
-def _render(stdscr: curses.window, lines: list[str], input_text: str, processing: str | None = None, scroll: int = 0) -> None:
+def _render(
+    stdscr: curses.window,
+    lines: list[str],
+    input_text: str,
+    processing: str | None = None,
+    scroll: int = 0,
+    suggestions: list[tuple[str, str]] | None = None,
+    selected_suggestion: int = 0,
+) -> None:
     stdscr.erase()
     height, width = stdscr.getmaxyx()
     input_height = 3 if processing is None else 0
@@ -353,6 +616,7 @@ def _render(stdscr: curses.window, lines: list[str], input_text: str, processing
     field = "│ " + _clip(prompt + input_text, width - 4).ljust(width - 4) + " │"
     base = height - 3
     try:
+        _draw_suggestion_popup(stdscr, base, width, suggestions or [], selected_suggestion)
         stdscr.addnstr(base, 0, top, width - 1)
         stdscr.addnstr(base + 1, 0, field, width - 1)
         stdscr.addnstr(base + 2, 0, bottom, width - 1)
@@ -361,3 +625,41 @@ def _render(stdscr: curses.window, lines: list[str], input_text: str, processing
     except curses.error:
         pass
     stdscr.refresh()
+
+
+def _draw_suggestion_popup(
+    stdscr: curses.window,
+    input_top: int,
+    width: int,
+    suggestions: list[tuple[str, str]],
+    selected: int,
+) -> None:
+    if not suggestions or input_top < 5:
+        return
+    popup_width = min(max(46, width // 2), width - 4)
+    visible = suggestions[: min(6, input_top - 2)]
+    popup_height = len(visible) + 2
+    left = 2
+    top = max(0, input_top - popup_height)
+    title = "─[ COMMANDS ]"
+    border_attr = curses.color_pair(1) if curses.has_colors() else curses.A_BOLD
+    selected_attr = curses.color_pair(2) | curses.A_REVERSE if curses.has_colors() else curses.A_REVERSE
+    normal_attr = curses.A_NORMAL
+    try:
+        stdscr.addnstr(top, left, "┌" + title + "─" * max(0, popup_width - len(title) - 2) + "┐", popup_width, border_attr)
+        for index, (command, description) in enumerate(visible):
+            pointer = "›" if index == selected else " "
+            inner = popup_width - 4
+            command_width = min(24, max(10, inner // 2))
+            description_width = max(0, inner - command_width - 3)
+            row_inner = (
+                f"{pointer} "
+                f"{_clip(command, command_width).ljust(command_width)} "
+                f"{_clip(description, description_width).ljust(description_width)}"
+            )
+            row = f"│ {row_inner[:inner].ljust(inner)} │"
+            attr = selected_attr if index == selected else normal_attr
+            stdscr.addnstr(top + index + 1, left, row, popup_width, attr)
+        stdscr.addnstr(top + popup_height - 1, left, "└" + "─" * (popup_width - 2) + "┘", popup_width, border_attr)
+    except curses.error:
+        pass

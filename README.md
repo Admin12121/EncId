@@ -2,7 +2,7 @@
 
 ![encid logo](assets/logo.svg)
 
-`encid` is a fast terminal tool for CTF, cryptography, and forensics triage. It identifies likely hashes, ciphertext, file signatures, and encoded data, then recursively decodes safe layers while showing the exact chain and confidence for each step.
+`encid` is a fast terminal tool for CTF, cryptography, and forensics triage. It identifies structured hash formats, ambiguous hash/key/ciphertext material, file signatures, and encoded data, then recursively decodes safe layers while showing the exact chain and confidence for each step.
 
 It is heuristic, not magic. Some byte strings are genuinely ambiguous, so encid reports confidence and evidence instead of pretending that MD5-shaped hex, random hex, ciphertext, and raw bytes are always distinguishable.
 
@@ -28,16 +28,16 @@ After publishing to PyPI:
 uv tool install -U encid
 ```
 
-The runtime is stdlib-only, which keeps packaging practical for Debian, Arch, Homebrew, Nix, and other distro channels.
+The decoder and TUI stay lightweight; password verification and real cipher support use maintained `bcrypt` and `cryptography` packages instead of hand-written crypto.
 
 ## Distro Packaging Path
 
 - PyPI/uv: publish the wheel and sdist from `uv build`; users install with `uv tool install -U encid`.
-- Debian/Ubuntu: package the wheel with the `encid` console script and depend on `python3`.
+- Debian/Ubuntu: package the wheel with the `encid` console script and depend on `python3`, `python3-cryptography`, and a bcrypt package.
 - Arch: a `PKGBUILD` can build from the sdist with PEP 517 and install the generated wheel.
 - Homebrew: a formula can use the sdist URL and expose the `encid` script from the Python virtualenv.
 
-Because encid has no runtime dependencies, distro packages do not need vendored libraries.
+Because the crypto dependencies are common distro packages, encid still does not need vendored crypto code.
 
 ## Usage
 
@@ -51,6 +51,8 @@ encid --json "gAAAAAB..."
 encid --no-tui "SGVsbG8="
 encid --all --explain "MULTI_LAYER_STRING"
 encid --risky "CLASSICAL_OR_ESOLANG_CTF_TEXT"
+encid decrypt --ask-password '$2b$10$...'
+encid decrypt --type aes-256-cbc --ask-password --iv-hex 00112233445566778899aabbccddeeff "..."
 ```
 
 When attached to a real terminal, `encid` opens the interactive TUI by default. Paste a value, wait for the processing view, inspect the result cards, then paste the next value. Use `--no-tui` for one-shot plain text output, and `--json` for machine-readable output.
@@ -67,6 +69,9 @@ TUI commands:
 /explain   toggle reasons/evidence
 /json      toggle JSON rendering inside the TUI
 /depth N   set recursive decode depth
+/decrypt   start password/key verification or decryption
+/type T    choose bcrypt, sha256, xor, aes-256-cbc, and other supported types
+/passwd    enter password/key with masked input
 ```
 
 Quote inputs that contain shell metacharacters, especially password hashes with `$`:
@@ -83,6 +88,7 @@ Default mode favors lower false positives. `--risky` enables broader brute-force
 encid/
   encid.py          CLI, recursive engine, result builder
   tui.py            stdlib curses TUI renderer and prompt loop
+  crypto.py         password hash verification and supported decrypt operations
   decoders/         decoding transforms and decoder registry
   identifiers/      hash, token, crypto, file, and encoding identifiers
   scoring/          entropy, text scoring, confidence ranking
@@ -110,9 +116,36 @@ tests/
 
 JSFuck, AAEncode, and JJEncode are identified, but encid does not execute JavaScript for safety.
 
+## Password Verify And Decrypt
+
+`encid decrypt` handles two cases:
+
+- Password hashes are verified, not decrypted. Examples: bcrypt, Django PBKDF2, LDAP SHA/SSHA, and explicit raw digest checks such as `--type sha256`.
+- Ciphertexts are decrypted only when the type and required parameters are known. A password alone is not enough for real encryption unless the format carries the missing salt/IV/tag or you provide them.
+
+Examples:
+
+```bash
+encid decrypt --ask-password '$2b$10$...'
+encid decrypt --type sha256 --ask-password 2bb80d...
+encid decrypt --type xor --password key 0d070a...
+encid decrypt --type aes-256-cbc --ask-password --iv-hex 00112233445566778899aabbccddeeff "..."
+encid decrypt --type openssl-aes-256-cbc --ask-password "U2FsdGVkX1..."
+encid decrypt --list-types
+```
+
+In the TUI, analyze a value first. If encid identifies a structured hash/encryption format with high confidence, it asks whether you have the password/key. You can also run the flow manually:
+
+```text
+/decrypt
+/type aes-256-cbc
+```
+
+After `/type`, encid opens a masked password prompt. `/passwd` can rerun the prompt for the selected type.
+
 ## Identifiers
 
-- Hash/KDF/key shapes: CRC/checksums, MD5/NTLM-sized values, SHA1, SHA2, SHA3, Keccak, BLAKE2-sized values, raw KDF output, raw keys, and ciphertext-like hex blobs
+- Ambiguous raw material: fixed-width hex that matches checksum, digest, KDF, key, ciphertext, or random-byte sizes is reported as `material`, not as a proven hash algorithm
 - Password hash formats: bcrypt, Argon2, scrypt, yescrypt, sha256crypt, sha512crypt, md5crypt, apr1, phpass, Django PBKDF2, LDAP SSHA, MySQL, NetNTLM, Kerberos, MSSQL, Oracle S: candidates
 - Crypto/token formats: Fernet, OpenSSL salted, PGP, age, Ansible Vault, SOPS, JWT/JWS, JWE, PEM keys, certificates, signatures
 - File/archive magic: PNG, JPEG, GIF, PDF, ZIP-derived formats, 7z, RAR, gzip, bzip2, xz, ELF, PE, SQLite, pcap, pcapng
@@ -133,9 +166,10 @@ This does not remove ambiguity, but it makes false positives less likely and eas
 
 ## Current Limits
 
-- Hashes are identified, not cracked.
-- Encryption is identified by structure and entropy, not decrypted without keys.
-- Raw hex cannot prove its algorithm by length alone. A 128-hex-character value may be SHA512, SHA3-512, BLAKE2b, scrypt/PBKDF output, key material, ciphertext, or random bytes.
+- Hashes are identified and can be password-verified for supported formats, but not cracked.
+- Encryption is identified by structure and entropy. Supported ciphers can be decrypted only when the password/key and required IV/salt/tag details are available.
+- Raw hex cannot prove its algorithm by length alone. A 128-hex-character value may be SHA512, SHA3-512, BLAKE2b, scrypt/PBKDF output, key material, ciphertext, or random bytes, so encid reports it as ambiguous material.
+- Classical cipher detection is advisory. It uses text-shape statistics and repeated-sequence hints, then requires a successful decode chain before treating the output as solved.
 - Morse code loses letter case. If Morse wraps Base64 or another case-sensitive encoding, encid can warn but cannot recover the original case without context.
 - JS-based encodings are not evaluated.
 - Deep file forensics is still future work: steganography, images, audio spectrograms, PCAP stream carving, PDFs, Office macros, nested archives, QR codes, and EXIF extraction are intentionally not deep-analyzed yet.

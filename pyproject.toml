@@ -27,7 +27,10 @@ classifiers = [
   "Topic :: Security",
   "Topic :: Utilities",
 ]
-dependencies = []
+dependencies = [
+  "bcrypt>=4.1",
+  "cryptography>=42",
+]
 
 [project.urls]
 Homepage = "https://github.com/admin12121/encid"

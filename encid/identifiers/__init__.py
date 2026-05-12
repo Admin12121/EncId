@@ -5,7 +5,7 @@ import json
 import re
 
 from encid.models import Detection
-from encid.scoring import entropy, preview, printable_ratio
+from encid.scoring import chi_square_english, entropy, preview, printable_ratio
 
 
 def _compact(text: str) -> str:
@@ -22,15 +22,18 @@ def _det(
     return Detection(typ, name, confidence, reason, tuple(item for item in evidence if item))
 
 
+RAW_HEX_WIDTHS: dict[int, tuple[str, float, str]] = {
+    4: ("raw 16-bit hex/checksum-sized material", 0.34, "CRC16-sized value, small integer, byte data, or random hex"),
+    8: ("raw 32-bit hex/checksum-sized material", 0.42, "CRC32/Adler32-sized value, color/integer, byte data, or random hex"),
+    32: ("raw 128-bit hex material", 0.56, "MD5/NTLM-sized digest, UUID-sized value, key material, ciphertext, or random bytes"),
+    40: ("raw 160-bit hex material", 0.58, "SHA1/RIPEMD160-sized digest, key material, ciphertext, or random bytes"),
+    56: ("raw 224-bit hex material", 0.56, "SHA224/SHA3-224-sized digest, KDF output, key material, ciphertext, or random bytes"),
+    64: ("raw 256-bit hex material", 0.58, "SHA256/SHA3-256/BLAKE2s/Keccak-sized digest, KDF output, key material, ciphertext, or random bytes"),
+    96: ("raw 384-bit hex material", 0.56, "SHA384/SHA3-384-sized digest, KDF output, key material, ciphertext, or random bytes"),
+    128: ("raw 512-bit hex material", 0.58, "SHA512/SHA3-512/BLAKE2b-sized digest, scrypt/PBKDF output, key material, ciphertext, or random bytes"),
+}
+
 HASH_PATTERNS: tuple[tuple[str, str, float, str], ...] = (
-    ("CRC16/checksum candidate", r"^[a-fA-F0-9]{4}$", 0.36, "4 hex chars. Could be a small checksum or ordinary hex."),
-    ("CRC32 / Adler32 candidate", r"^[a-fA-F0-9]{8}$", 0.46, "8 hex chars. Could be CRC32, Adler32, a color, an integer, or bytes."),
-    ("128-bit hex digest/key candidate", r"^[a-fA-F0-9]{32}$", 0.64, "32 hex chars. Could be MD5, NTLM, a UUID-sized value, key material, ciphertext, or random bytes."),
-    ("160-bit hex digest candidate", r"^[a-fA-F0-9]{40}$", 0.66, "40 hex chars. Could be SHA1, RIPEMD160, or another 160-bit value."),
-    ("224-bit hex digest/KDF candidate", r"^[a-fA-F0-9]{56}$", 0.62, "56 hex chars. Could be SHA224, SHA3-224, KDF output, key material, or ciphertext."),
-    ("256-bit hex digest/KDF/key candidate", r"^(?:0x)?[a-fA-F0-9]{64}$", 0.64, "64 hex chars. Could be SHA256, SHA3-256, BLAKE2s, Keccak, a 256-bit key, KDF output, or ciphertext."),
-    ("384-bit hex digest/KDF candidate", r"^[a-fA-F0-9]{96}$", 0.62, "96 hex chars. Could be SHA384, SHA3-384, KDF output, key material, or ciphertext."),
-    ("512-bit hex digest/KDF/key candidate", r"^[a-fA-F0-9]{128}$", 0.64, "128 hex chars. Could be SHA512, SHA3-512, BLAKE2b, scrypt/PBKDF output, a 512-bit key, or ciphertext."),
     ("bcrypt", r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$", 0.96, "bcrypt modular crypt format."),
     ("Argon2 PHC", r"^\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\$", 0.96, "Argon2 PHC string format."),
     ("scrypt PHC/passlib", r"^\$(?:scrypt|7)\$", 0.88, "scrypt encoded password hash format."),
@@ -50,6 +53,33 @@ HASH_PATTERNS: tuple[tuple[str, str, float, str], ...] = (
 )
 
 
+def identify_hex_material(text: str) -> list[Detection]:
+    value = text.strip()
+    body = value[2:] if value.startswith(("0x", "0X")) else value
+    if not re.fullmatch(r"[a-fA-F0-9]+", body):
+        return []
+
+    match = RAW_HEX_WIDTHS.get(len(body))
+    if match is None:
+        return []
+
+    name, confidence, possibilities = match
+    reason = (
+        f"{len(body)} contiguous hex chars ({len(body) * 4} bits). "
+        "Length matches common digest/key widths, but raw hex has no algorithm metadata. "
+        f"It could be {possibilities}."
+    )
+    return [_det(
+        "material",
+        name,
+        confidence,
+        reason,
+        f"hex_chars={len(body)}",
+        f"bytes={len(body) // 2}",
+        "algorithm=unknown",
+    )]
+
+
 def identify_hash(text: str) -> list[Detection]:
     value = text.strip()
     out = []
@@ -67,6 +97,35 @@ def identify_hash(text: str) -> list[Detection]:
     return out
 
 
+def _index_of_coincidence(letters: list[str]) -> float:
+    total = len(letters)
+    if total < 2:
+        return 0.0
+    counts: dict[str, int] = {}
+    for letter in letters:
+        key = letter.lower()
+        counts[key] = counts.get(key, 0) + 1
+    numerator = sum(count * (count - 1) for count in counts.values())
+    return numerator / (total * (total - 1))
+
+
+def _repeated_ngram_count(letters: list[str], width: int = 3, limit: int = 8) -> int:
+    stream = "".join(letter.lower() for letter in letters)
+    if len(stream) < width * 2:
+        return 0
+    seen: set[str] = set()
+    repeats = 0
+    for index in range(0, len(stream) - width + 1):
+        ngram = stream[index:index + width]
+        if ngram in seen:
+            repeats += 1
+            if repeats >= limit:
+                return repeats
+        else:
+            seen.add(ngram)
+    return repeats
+
+
 def identify_encoding(text: str) -> list[Detection]:
     value = text.strip()
     compact = _compact(text)
@@ -77,7 +136,7 @@ def identify_encoding(text: str) -> list[Detection]:
     if re.fullmatch(r"(?:\\x[0-9a-fA-F]{2}){2,}|(?:0x[0-9a-fA-F]{2}[\s,;:_-]*){2,}", value):
         out.append(_det("encoding", "escaped hex bytes", 0.86, "Explicit byte escape markers.", "\\xNN or 0xNN tokens"))
     elif len(compact) >= 4 and len(compact) % 2 == 0 and re.fullmatch(r"[a-fA-F0-9]+", compact):
-        confidence = 0.62 if len(compact) in {8, 32, 40, 56, 64, 96, 128} else 0.72
+        confidence = 0.54 if len(compact) in {8, 32, 40, 56, 64, 96, 128} else 0.72
         out.append(_det("encoding", "hex/base16 candidate", confidence, "Even-length hex alphabet. May also be a hash or random bytes.", f"hex_chars={len(compact)}"))
 
     if len(compact) >= 8 and re.fullmatch(r"[A-Z2-7=]+", compact.upper()):
@@ -158,16 +217,51 @@ def identify_classical_cipher(text: str) -> list[Detection]:
     value = text.strip()
     if len(value) < 16:
         return []
+    compact = _compact(value)
+    if re.fullmatch(r"(?:0x)?[a-fA-F0-9]+", compact):
+        return []
+    if re.search(r"\{[^}]{3,}\}", value):
+        return []
     letters = [char for char in value if char.isalpha() and char.isascii()]
     if len(letters) < 12:
         return []
     alpha_ratio = len(letters) / max(1, len(value))
+    whitespace_ratio = sum(char.isspace() for char in value) / max(1, len(value))
+    uppercase_ratio = sum(char.isupper() for char in letters) / max(1, len(letters))
+    chi = chi_square_english(value)
+    ic = _index_of_coincidence(letters)
+    wordish_plaintext = whitespace_ratio >= 0.10 and chi < 130
     out: list[Detection] = []
-    if alpha_ratio > 0.70:
-        out.append(_det("cipher", "classical substitution/transposition candidate", 0.36, "Mostly alphabetic text. Could be Caesar, affine, Vigenere, rail fence, or plain text."))
-    repeated = re.findall(r"([A-Za-z]{3,}).*?\1", value)
-    if repeated:
-        out.append(_det("cipher", "Vigenere/repeating-key candidate", 0.42, "Repeated alphabetic sequences can indicate a repeating-key cipher, but this is weak evidence.", f"repeats={len(repeated)}"))
+
+    if alpha_ratio > 0.82 and not wordish_plaintext:
+        confidence = 0.22
+        evidence = [f"alpha_ratio={alpha_ratio:.2f}", f"whitespace_ratio={whitespace_ratio:.2f}", f"ic={ic:.3f}"]
+        if whitespace_ratio < 0.04:
+            confidence += 0.06
+        if uppercase_ratio > 0.85:
+            confidence += 0.03
+            evidence.append(f"uppercase_ratio={uppercase_ratio:.2f}")
+        if 0.035 <= ic <= 0.075:
+            confidence += 0.03
+        out.append(_det(
+            "cipher",
+            "classical cipher text-shape signal",
+            min(confidence, 0.34),
+            "Mostly alphabetic text with weak ciphertext-like shape. This is advisory only; it cannot prove Caesar, affine, Vigenere, rail fence, or transposition without a successful decode.",
+            *evidence,
+        ))
+
+    repeats = _repeated_ngram_count(letters)
+    if repeats and len(letters) >= 32 and not wordish_plaintext:
+        confidence = 0.26 + min(0.08, repeats * 0.02)
+        out.append(_det(
+            "cipher",
+            "Vigenere/repeating-key candidate",
+            confidence,
+            "Repeated alphabetic sequences can indicate a repeating-key cipher, but this remains weak heuristic evidence unless a decode succeeds.",
+            f"repeated_trigrams={repeats}",
+            f"ic={ic:.3f}",
+        ))
     return out
 
 
@@ -288,6 +382,7 @@ def identify_all(text: str, raw: bytes) -> list[Detection]:
     detections: list[Detection] = []
     detections.extend(magic_identify(raw))
     detections.extend(identify_hash(text))
+    detections.extend(identify_hex_material(text))
     detections.extend(identify_crypto_or_tokens(text, raw))
     detections.extend(identify_encoding(text))
     detections.extend(identify_classical_cipher(text))
