@@ -312,9 +312,31 @@ def output_text(result: dict, *, show_all: bool = False, explain: bool = False, 
 def _read_input(args: argparse.Namespace) -> bytes:
     if args.file:
         return Path(args.file).read_bytes()
-    if args.value is not None:
-        return args.value.encode()
+    value = _value_from_args(args)
+    if value is not None:
+        return value.encode()
     return sys.stdin.buffer.read()
+
+
+def _value_from_args(args: argparse.Namespace) -> str | None:
+    if args.value is None:
+        return None
+    parts = [args.value, *getattr(args, "extra", [])]
+    return " ".join(parts)
+
+
+def _is_tui_command(args: argparse.Namespace) -> bool:
+    value = (args.value or "").lower()
+    extra = [item.lower() for item in getattr(args, "extra", [])]
+    return value in {"tui", "open"} and (not extra or extra == ["tui"])
+
+
+def _should_launch_tui(args: argparse.Namespace) -> bool:
+    if args.no_tui or args.json or args.self_test or args.list_decoders:
+        return False
+    if args.tui or args.interactive or _is_tui_command(args):
+        return True
+    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def _options_from_args(args: argparse.Namespace) -> EngineOptions:
@@ -416,7 +438,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="encid",
         description="Recursive decoder and identifier for encodings, hashes, ciphertext, and CTF-style data.",
     )
-    parser.add_argument("value", nargs="?", help="input string")
+    parser.add_argument("value", nargs="?", help="input string, or 'tui' / 'open tui'")
+    parser.add_argument("extra", nargs="*", help=argparse.SUPPRESS)
     parser.add_argument("-f", "--file", help="read raw input from file")
     parser.add_argument("-d", "--max-depth", type=int, default=8, help="max recursive decoding layers")
     parser.add_argument("--beam-size", type=int, default=50, help="candidate search width")
@@ -425,7 +448,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="JSON output")
     parser.add_argument("--all", action="store_true", help="show alternate decode chains")
     parser.add_argument("--explain", action="store_true", help="show reasons and evidence")
-    parser.add_argument("-i", "--interactive", action="store_true", help="start an interactive shell")
+    parser.add_argument("-i", "--interactive", action="store_true", help="start the TUI console")
+    parser.add_argument("--tui", action="store_true", help="force the TUI console")
+    parser.add_argument("--no-tui", action="store_true", help="print once and exit instead of opening the TUI")
     parser.add_argument("--list-decoders", action="store_true", help="list available decoder families")
     parser.add_argument("--self-test", action="store_true", help="run quick smoke tests")
     parser.add_argument("--version", action="version", version=f"encid {__version__}")
@@ -444,8 +469,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test(args)
 
-    if args.interactive:
-        return run_interactive(args)
+    if _should_launch_tui(args):
+        from encid.tui import TuiOptions, run_tui
+
+        initial_value = None
+        if args.file:
+            initial_value = Path(args.file).read_bytes().decode("latin-1", errors="replace")
+        elif not _is_tui_command(args):
+            initial_value = _value_from_args(args)
+        return run_tui(
+            TuiOptions(
+                engine=_options_from_args(args),
+                show_all=args.all,
+                explain=args.explain,
+                json_output=False,
+            ),
+            initial_value=initial_value,
+        )
 
     raw = _read_input(args)
     if not raw:

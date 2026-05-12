@@ -42,13 +42,31 @@ Because encid has no runtime dependencies, distro packages do not need vendored 
 ## Usage
 
 ```bash
+encid
+encid open tui
 encid "SGVsbG8="
 encid "7069636f4354467b6865785f746573747d"
 encid -f sample.bin
 encid --json "gAAAAAB..."
+encid --no-tui "SGVsbG8="
 encid --all --explain "MULTI_LAYER_STRING"
 encid --risky "CLASSICAL_OR_ESOLANG_CTF_TEXT"
-encid --interactive
+```
+
+When attached to a real terminal, `encid` opens the interactive TUI by default. Paste a value, wait for the processing view, inspect the result cards, then paste the next value. Use `--no-tui` for one-shot plain text output, and `--json` for machine-readable output.
+
+TUI commands:
+
+```text
+/help      show commands
+/bye       exit
+/clear     clear the console
+/risky     enable broader decoders
+/safe      disable risky decoders
+/all       toggle alternate chains
+/explain   toggle reasons/evidence
+/json      toggle JSON rendering inside the TUI
+/depth N   set recursive decode depth
 ```
 
 Quote inputs that contain shell metacharacters, especially password hashes with `$`:
@@ -64,6 +82,7 @@ Default mode favors lower false positives. `--risky` enables broader brute-force
 ```text
 encid/
   encid.py          CLI, recursive engine, result builder
+  tui.py            stdlib curses TUI renderer and prompt loop
   decoders/         decoding transforms and decoder registry
   identifiers/      hash, token, crypto, file, and encoding identifiers
   scoring/          entropy, text scoring, confidence ranking

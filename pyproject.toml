@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [
-  { name = "encid maintainers" }
+  { name = "admin12121" }
 ]
 keywords = [
   "ctf",
@@ -30,8 +30,8 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/encid/encid"
-Issues = "https://github.com/encid/encid/issues"
+Homepage = "https://github.com/admin12121/encid"
+Issues = "https://github.com/admin12121/encid/issues"
 
 [project.scripts]
 encid = "encid.encid:main"
