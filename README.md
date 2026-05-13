@@ -12,9 +12,9 @@ The project is maintained by **admin12121**.
 
 ## Status
 
-Current public release target: **0.2.0**.
+Current public release target: **1.0.1**.
 
-The project is actively monitored and updated. The `0.x` series is intended to be useful and installable while the API and output schema continue to evolve before a future `1.0.0` stable release.
+The project is actively monitored and updated. Version `1.0.1` is the first public stable release target for the CLI, TUI, package metadata, and documented command behavior.
 
 ## Installation
 
