@@ -1146,7 +1146,8 @@ def decoder_outputs(data: bytes, *, include_risky: bool = False, max_output_size
     for decoder in DECODER_FUNCTIONS:
         try:
             attempts = list(decoder(data))
-        except Exception:
+        # One broken decoder must not stop independent detector probes.
+        except Exception:  # nosec B112
             continue
         for attempt in attempts:
             if not attempt.data or attempt.data == data or len(attempt.data) > max_output_size:

@@ -284,7 +284,7 @@ def _verify_ldap_sha(value: str, password: str, typ: str) -> PasswordResult:
     if len(raw) < 20:
         return _result("verify", typ, False, "LDAP SHA digest is too short", 0.0)
     digest, salt = raw[:20], raw[20:]
-    actual = hashlib.sha1(password.encode() + salt).digest()
+    actual = hashlib.sha1(password.encode() + salt, usedforsecurity=False).digest()
     ok = hmac.compare_digest(actual, digest)
     return _verify_result(typ, ok, (f"salt_bytes={len(salt)}",))
 
@@ -501,7 +501,8 @@ def _aes_ecb_decrypt(data: bytes, key: bytes, typ: str, evidence: tuple[str, ...
         return _result("decrypt", typ, False, "cryptography dependency is not installed", 0.0)
     if len(data) % 16:
         return _result("decrypt", typ, False, "AES-ECB ciphertext length must be a multiple of 16 bytes", 0.0)
-    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    # ECB is intentionally available for legacy/CTF ciphertext analysis, not for new encryption.
+    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()  # nosec B305
     padded = decryptor.update(data) + decryptor.finalize()
     output, padding_evidence, warning = _maybe_unpad_pkcs7(padded, no_padding)
     confidence = _plaintext_confidence(output, authenticated=False)
@@ -579,7 +580,7 @@ def _openssl_evp_bytes_to_key(password: bytes, salt: bytes, key_len: int, iv_len
     output = b""
     previous = b""
     while len(output) < key_len + iv_len:
-        previous = hashlib.md5(previous + password + salt).digest()
+        previous = hashlib.md5(previous + password + salt, usedforsecurity=False).digest()
         output += previous
     return output[:key_len], output[key_len:key_len + iv_len]
 

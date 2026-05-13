@@ -253,7 +253,7 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
         "pending": initial_value,
         "last_input": None,
         "last_result": None,
-        "password_offer": False,
+        "credential_offer": False,
         "decrypt_enabled": False,
         "decrypt_target": None,
         "decrypt_type": None,
@@ -268,8 +268,8 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
                 state["lines"].extend(rendered)
                 state["last_input"] = value
                 state["last_result"] = result
-                state["password_offer"] = _should_offer_password(result)
-                if state["password_offer"]:
+                state["credential_offer"] = _should_offer_password(result)
+                if state["credential_offer"]:
                     state["lines"].append("log: password/key available? type y to verify/decrypt, n to skip")
                 state["scroll"] = 0
             continue
@@ -281,12 +281,12 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
         if not command:
             continue
         lowered = command.lower()
-        if state.get("password_offer") and lowered in {"y", "yes"}:
-            state["password_offer"] = False
+        if state.get("credential_offer") and lowered in {"y", "yes"}:
+            state["credential_offer"] = False
             _start_password_offer(stdscr, options, state)
             continue
-        if state.get("password_offer") and lowered in {"n", "no"}:
-            state["password_offer"] = False
+        if state.get("credential_offer") and lowered in {"n", "no"}:
+            state["credential_offer"] = False
             state["lines"].append("log: password prompt skipped")
             continue
         if command in {"/bye", "/quit", "/exit", ":q", ":quit"}:
@@ -297,7 +297,7 @@ def _run_curses(stdscr: curses.window, options: TuiOptions, initial_value: str |
             continue
         if command == "/clear":
             state["lines"] = _welcome_lines(max(72, stdscr.getmaxyx()[1] - 2))
-            state["password_offer"] = False
+            state["credential_offer"] = False
             state["decrypt_enabled"] = False
             state["decrypt_target"] = None
             state["decrypt_type"] = None

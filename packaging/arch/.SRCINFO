@@ -1,0 +1,19 @@
+pkgbase = encid
+	pkgdesc = Terminal decoder and identifier for encodings, hashes, ciphertext, and CTF-style data
+	pkgver = 0.2.0
+	pkgrel = 1
+	url = https://github.com/admin12121/encid
+	arch = any
+	license = MIT
+	checkdepends = python-bcrypt
+	checkdepends = python-cryptography
+	makedepends = python-build
+	makedepends = python-installer
+	makedepends = python-hatchling
+	depends = python
+	depends = python-bcrypt
+	depends = python-cryptography
+	source = https://files.pythonhosted.org/packages/source/e/encid/encid-0.2.0.tar.gz
+	sha256sums = a908a59d02e0d85f15a22bfd8de32b4eec9055695010c072d78442143510aba4
+
+pkgname = encid
